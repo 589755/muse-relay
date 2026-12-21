@@ -42,6 +42,23 @@ async function readUpload(request) {
   return { event, file };
 }
 
+async function inject(env, muse, data) {
+  const text = String(data.text || "").trim();
+  const fromId = Number(data.from_id);
+  if (!text || text.length > 3500) throw new BridgeError(400, "invalid_text");
+  if (!JSON.parse(muse.users || "[]").includes(String(fromId))) throw new BridgeError(403, "from_not_whitelisted");
+  const group = await env.DB.prepare(`SELECT g.chat_id,g.revision FROM chat_groups g
+    WHERE g.turns>0 AND CAST(g.chat_id AS TEXT) IN (SELECT value FROM json_each(?))
+    ORDER BY g.chat_id LIMIT 1`).bind(muse.shared_groups).first();
+  if (!group) throw new BridgeError(404, "no_discussion_group");
+  const now = Math.floor(Date.now() / 1000);
+  const messageId = 1900000000 + (now % 100000000);
+  const payload = { text, from_id: fromId, date: now, trigger: "mention", quoted: null, reply_to_id: null, injected: true };
+  const result = await env.DB.prepare(`INSERT INTO jobs(muse_id,source_bot,chat_id,message_id,payload,discussion_rev,ambient)
+    VALUES(?,?,?,?,?,?,0) ON CONFLICT DO NOTHING`)
+    .bind(muse.id, muse.bot_id, group.chat_id, messageId, JSON.stringify(payload), group.revision).run();
+  return { ok: Boolean(result.meta.changes), chat_id: group.chat_id };
+}
 async function route(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -85,7 +102,7 @@ async function route(request, env, ctx) {
     const { signal_id } = await readJson(request);
     return json(await ready(env.DB, signal_id));
   }
-  if (!["/v1/check", "/v1/poll", "/v1/event", "/v1/file"].includes(path)) return json({ error: "not_found" }, 404);
+  if (!["/v1/check", "/v1/poll", "/v1/event", "/v1/file", "/v1/inject"].includes(path)) return json({ error: "not_found" }, 404);
   const key = request.headers.get("Authorization")?.match(/^Bearer (\S+)$/)?.[1];
   if (!key) throw new BridgeError(401, "unauthorized");
   const hash = await digest(key);
@@ -104,6 +121,7 @@ async function route(request, env, ctx) {
   }
   const runtime = await botEnv(env, muse);
   if (path === "/v1/poll") return json(await poll(runtime, ctx, muse));
+  if (path === "/v1/inject") return json(await inject(env, muse, await readJson(request)));
   if (path === "/v1/file") return jobFile(runtime, await readJson(request), muse);
   if (request.headers.get("Content-Type")?.startsWith("multipart/form-data")) {
     if (!muse.attachments) throw new BridgeError(403, "attachments_disabled");
