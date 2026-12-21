@@ -109,7 +109,8 @@ export function selectMuse(m, rules) {
 async function recordGroupInput(db, m, thread, attachment) {
   const raw = m.text ?? m.caption ?? "";
   const text = [...raw].slice(0, 1500).join("");
-  const body = JSON.stringify({ text, truncated: text !== raw, file_kind: attachment?.kind ?? null });
+  const body = JSON.stringify({ text, truncated: text !== raw, file_kind: attachment?.kind ?? null,
+    ...(attachment ? { attachment } : {}) });
   await db.prepare(`INSERT INTO group_messages(chat_id,message_id,thread_id,from_id,is_bot,name,username,body)
     SELECT ?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM chat_groups WHERE chat_id=? AND full_chat=1)
       AND NOT EXISTS(SELECT 1 FROM moderation_log WHERE chat_id=? AND message_id=? AND outcome='success' AND action!='mute')

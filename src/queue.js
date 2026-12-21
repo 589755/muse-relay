@@ -28,7 +28,32 @@ async function groupContext(db, muse, job) {
     .bind(job.chat_id, job.thread_id, job.message_id, job.message_id, Number(job.discussion_turn>0),
       muse.groups_mode, muse.users).all();
   return [...inputs.reverse(), ...results.reverse()].sort((a,b) => a.date-b.date)
-    .map(({ shared_reply, ...sender }) => ({ ...sender, ...JSON.parse(shared_reply) }));
+    .map(({ shared_reply, ...sender }) => {
+      const { attachment, ...body } = JSON.parse(shared_reply);
+      return { ...sender, ...body };
+    });
+}
+
+// Recent files the whitelisted user posted in this group, newest first, so every
+// discussion speaker can download the same group file, not only the first turn.
+async function groupAttachments(db, muse, job) {
+  if (!sharing(muse, job.chat_id) || !muse.attachments) return [];
+  const users = JSON.parse(muse.users || "[]");
+  if (!users.length) return [];
+  const { results } = await db.prepare(`SELECT x.body FROM group_messages x
+    JOIN chat_groups g ON g.chat_id=x.chat_id
+    WHERE x.chat_id=? AND x.thread_id IS ? AND g.full_chat=1 AND x.is_bot=0
+      AND x.created>unixepoch()-21600 AND x.message_id<=?
+      AND CAST(x.from_id AS TEXT) IN (SELECT value FROM json_each(?))
+      AND json_extract(x.body,'$.attachment.file_id') IS NOT NULL
+    ORDER BY x.created DESC,x.message_id DESC LIMIT 3`)
+    .bind(job.chat_id, job.thread_id, job.message_id, muse.users).all();
+  return results.map(row => JSON.parse(row.body).attachment).filter(a => a?.file_id);
+}
+
+function attachmentList(own, recent) {
+  const seen = new Set();
+  return [own, ...recent].filter(a => a?.file_id && !seen.has(a.file_id) && seen.add(a.file_id)).slice(0, 3);
 }
 
 function sharedReply(muse, job, event) {
@@ -73,11 +98,11 @@ export async function poll(env, ctx, muse) {
   const { attachment, owner_revision, ...message } = JSON.parse(payload);
   const is_owner = owner_revision != null && Boolean(await env.DB.prepare(
     "SELECT 1 FROM bridge_settings WHERE owner_id=? AND revision=?").bind(message.from_id, owner_revision).first());
-  const attachments = [];
-  if (attachment) {
-    const { file_id, ...metadata } = attachment;
-    attachments.push({ ...metadata, downloadable: Boolean(muse.attachments && !attachment.too_large) });
-  }
+  const recent = job.chat_id < 0 ? await groupAttachments(env.DB, muse, job) : [];
+  const attachments = attachmentList(attachment, recent).map((item, index) => {
+    const { file_id, ...metadata } = item;
+    return { ...metadata, index, downloadable: Boolean(muse.attachments && !item.too_large) };
+  });
   const session = [muse.id, job.chat_id, job.thread_id ?? 0, message.from_id].join("/") +
     (discussion_turn ? "/discussion/" + job.message_id : "") +
     (is_owner ? "/owner/" + owner_revision : "");
@@ -97,13 +122,17 @@ export async function poll(env, ctx, muse) {
 export async function jobFile(env, data, muse) {
   if (!muse.enabled || !muse.attachments) throw new BridgeError(403, "attachments_disabled");
   checkLease(data);
-  const job = await env.DB.prepare(`SELECT payload FROM jobs
+  const job = await env.DB.prepare(`SELECT payload,chat_id,thread_id,message_id FROM jobs
     WHERE id=? AND lease=? AND muse_id=? AND source_bot=? AND done IS NULL AND until_ts>unixepoch()`)
     .bind(data.id, data.lease, muse.id, muse.bot_id).first();
   if (!job) throw new BridgeError(409, "lease_expired");
   const { attachment } = JSON.parse(job.payload);
-  if (!attachment) throw new BridgeError(404, "no_attachment");
-  return download(env, attachment);
+  const recent = job.chat_id < 0 ? await groupAttachments(env.DB, muse, job) : [];
+  const index = data.index ?? 0;
+  if (!Number.isSafeInteger(index) || index < 0) throw new BridgeError(400, "invalid_index");
+  const selected = attachmentList(attachment, recent)[index];
+  if (!selected) throw new BridgeError(404, "no_attachment");
+  return download(env, selected);
 }
 
 async function refreshTyping(env, museId) {
