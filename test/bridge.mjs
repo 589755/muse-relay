@@ -551,6 +551,32 @@ const history = await poll(service.key);
 assert.ok(history.group_context.some(m=>m.source==="bot" && m.text==="more bot input"));
 assert.ok(!history.group_context.some(m=>m.text==="bridge bot echo"));
 await skip(service,history);
+// A whitelisted group file stays downloadable for every discussion speaker.
+await admin("save", { ...opts, id: service.id, name: "Muse A", users: "77", shared_groups: "-99", attachments: true });
+await admin("save", { ...opts, id: other.id, users: "77", shared_groups: "-99", attachments: true });
+await group(79, false, 22, { document, from: { id: 77, first_name: "User" }, reply_to_message: undefined });
+const fileFirst = await poll(service.key);
+assert.equal(fileFirst.attachments[0].name, "表格.csv");
+assert.equal(fileFirst.attachments[0].downloadable, true);
+await finish(service.key, fileFirst, "first with file");
+const fileSecond = await poll(other.key);
+assert.equal(fileSecond.trigger, "discussion");
+assert.equal(fileSecond.attachments[0].name, "表格.csv");
+assert.equal(fileSecond.attachments[0].downloadable, true);
+assert.doesNotMatch(JSON.stringify(fileSecond), /telegram-private-id|file_id/);
+const secondFile = await worker.fetch(new Request(origin + "/v1/file", {
+  method: "POST", headers: auth(other.key),
+  body: JSON.stringify({ id: fileSecond.id, lease: fileSecond.lease, index: 0 }),
+}), env, ctx);
+assert.equal(secondFile.status, 200);
+assert.deepEqual([...new Uint8Array(await secondFile.arrayBuffer())], [0, 1, 255]);
+await request("/v1/file", { id: fileSecond.id, lease: fileSecond.lease, index: 9 }, auth(other.key), 404);
+await finish(other.key, fileSecond, "second with file");
+const fileThird = await poll(service.key);
+assert.equal(fileThird.attachments[0].name, "表格.csv");
+await finish(service.key, fileThird, "third with file");
+await admin("save", { ...opts, id: service.id, name: "Muse A", shared_groups: "-99", attachments: true });
+await admin("save", { ...opts, id: other.id, shared_groups: "-99", attachments: true });
 await admin("group", { ...options, turns:0, full_chat:false });
 assert.equal(sqlite.prepare("SELECT count(*) n FROM group_messages").get().n,0);
 await ordinary(77,"disabled");
